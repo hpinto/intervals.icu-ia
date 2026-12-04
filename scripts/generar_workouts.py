@@ -18,6 +18,8 @@ from google import genai
 from google.genai import types
 from scripts.intervals_utils import AzureBlobManager
 
+PRIORIDAD_RANK = {"A": 1, "B": 2, "C": 3}
+
 
 class IntervalsWorkoutGenerator:
     def __init__(self):
@@ -34,46 +36,150 @@ class IntervalsWorkoutGenerator:
         self.model_version = os.environ.get("GEMINI_MODEL_VERSION", "gemini-4-neon")
         self.thinking_level = os.environ.get("GEMINI_THINKING_LEVEL_GENERATOR", "high")
 
-    def _inferir_mesociclo_dinamico(self, hoy, carreras, mesociclo_previo, forzar_descarga):
+    @staticmethod
+    def _default_semanas_prep(tipo):
+        t = tipo.lower()
+        if "marat" in t or "42k" in t or "70.3" in t or ("ironman" in t and "5150" not in t):
+            return 16
+        if "5150" in t or "olímpico" in t or "olimpico" in t or "21k" in t:
+            return 8
+        return 12
+
+    @staticmethod
+    def _default_dias_taper(prioridad):
+        if prioridad == "A":
+            return 14
+        if prioridad == "B":
+            return 5
+        return 0
+
+    def _resolver_concurrencia(self, fecha_inicio, fecha_fin, carreras):
+        """
+        Resuelve determinísticamente la concurrencia de carreras con ventanas traslapadas:
+        - Prioridad A > B > C.
+        - Prioridad C jamás secuestra la rectoría del mesociclo ni dispara taper.
+        - Una carrera B cuya ventana de preparación se traslapa con una carrera A futura
+          queda subordinada a la A (salvo su micro-taper específico en su semana).
+        """
         carreras_validas = []
         for c in carreras:
             try:
                 f_c = datetime.datetime.strptime(c["fecha"], "%Y-%m-%d").date()
-                carreras_validas.append((f_c, c))
             except (ValueError, KeyError):
                 logging.error("[Error] Fecha inválida en calendario_carreras. Use YYYY-MM-DD.")
+                continue
 
-        carreras_validas.sort(key=lambda x: x[0])
+            c_norm = dict(c)
+            prio = str(c_norm.get("prioridad", "B")).upper()
+            if prio not in PRIORIDAD_RANK:
+                prio = "B"
+            c_norm["prioridad"] = prio
+            c_norm["semanas_prep"] = int(
+                c_norm.get("semanas_prep", self._default_semanas_prep(c_norm.get("tipo", "")))
+            )
+            c_norm["dias_taper"] = (
+                0 if prio == "C" else int(c_norm.get("dias_taper", self._default_dias_taper(prio)))
+            )
+            c_norm["_fecha"] = f_c
+            c_norm["_inicio_prep"] = f_c - datetime.timedelta(weeks=c_norm["semanas_prep"])
+            carreras_validas.append(c_norm)
 
-        for f_c, c in carreras_validas:
-            dias_pasados = (hoy - f_c).days
-            if 0 <= dias_pasados <= 14 and c.get("prioridad") == "A":
-                nom = c.get("nombre", c.get("tipo", "Competencia A"))
-                directriz = (
-                    f"\n[MESOCICLO INFERIDO DINÁMICAMENTE: TRANSICION POST-COMPETENCIA ({nom})]\n"
-                    f"REGLA OBLIGATORIA: El atleta compitió hace {dias_pasados} días en un evento Prioridad A. "
-                    f"Aplica regeneración tisular y parasimpática estricta: volumen reducido al 50%, exclusivamente Z1 y Z2 baja, cero impacto articular intenso y cero series de umbral.\n"
-                )
-                return "TRANSICION", c, directriz
+        carreras_validas.sort(key=lambda x: x["_fecha"])
 
-        futuras = [(f_c, c) for f_c, c in carreras_validas if f_c > hoy]
+        # 1. Recuperación post-competencia Prioridad A (0 a 14 días tras el evento)
+        for c in carreras_validas:
+            dias_pasados = (fecha_inicio - c["_fecha"]).days
+            if 0 <= dias_pasados <= 14 and c["prioridad"] == "A":
+                return "TRANSICION", c, [], [], None
+
+        # 2. Carreras futuras (incluye eventos que caen dentro de la semana planificada)
+        futuras = [c for c in carreras_validas if c["_fecha"] >= fecha_inicio]
         if not futuras:
-            return "BASE", None, "\n[MESOCICLO INFERIDO: BASE GENERAL]\nSin carreras futuras. Mantén desarrollo aeróbico polarizado.\n"
+            return None, None, [], [], None
 
-        f_inmediata, c_inmediata = futuras[0]
-        dias_inmediata = (f_inmediata - hoy).days
-        taper_inmediata = c_inmediata.get("dias_taper", 7)
+        # 3. Candidatas a carrera rectora: excluir C salvo que solo existan carreras C
+        candidatas = [c for c in futuras if c["prioridad"] in ("A", "B")]
+        if not candidatas:
+            candidatas = futuras
 
-        if dias_inmediata <= taper_inmediata:
-            estado_taper = "TAPER_A" if c_inmediata.get("prioridad") == "A" else "TAPER_B"
-            return estado_taper, c_inmediata, ""
+        futuras_a = [c for c in candidatas if c["prioridad"] == "A"]
 
-        futuras_a = [(f_c, c) for f_c, c in futuras if c.get("prioridad") == "A"]
-        f_rectora, c_rectora = futuras_a[0] if futuras_a else futuras[0]
+        # Subordinar carreras B cuya ventana se traslapa con una carrera A futura
+        no_subordinadas = []
+        for c in candidatas:
+            if c["prioridad"] == "B":
+                traslapa_con_a = any(
+                    c["_fecha"] >= a["_inicio_prep"] and c["_inicio_prep"] <= a["_fecha"]
+                    for a in futuras_a
+                )
+                if traslapa_con_a:
+                    continue
+            no_subordinadas.append(c)
 
-        dias_restantes_a = (f_rectora - hoy).days
-        dias_taper_a = c_rectora.get("dias_taper", 14)
-        dias_pre_taper = max(0, dias_restantes_a - dias_taper_a)
+        if not no_subordinadas:
+            no_subordinadas = candidatas
+
+        # Priorizar las candidatas cuya ventana de preparación ya está activa esta semana
+        activas = [c for c in no_subordinadas if fecha_fin >= c["_inicio_prep"]]
+        if activas:
+            activas.sort(key=lambda x: (PRIORIDAD_RANK[x["prioridad"]], x["_fecha"]))
+            carrera_rectora = activas[0]
+        else:
+            no_subordinadas.sort(key=lambda x: x["_fecha"])
+            carrera_rectora = no_subordinadas[0]
+
+        secundarias_futuras = [c for c in futuras if c is not carrera_rectora]
+        secundarias_semana = [
+            c for c in secundarias_futuras if fecha_inicio <= c["_fecha"] <= fecha_fin
+        ]
+
+        # 4. Evaluación de Taper (A > B; Prioridad C jamás activa taper)
+        if carrera_rectora["dias_taper"] > 0:
+            inicio_taper_r = carrera_rectora["_fecha"] - datetime.timedelta(days=carrera_rectora["dias_taper"])
+            if carrera_rectora["prioridad"] == "A" and (
+                fecha_inicio >= inicio_taper_r or fecha_inicio <= carrera_rectora["_fecha"] <= fecha_fin
+            ):
+                return "TAPER_A", carrera_rectora, secundarias_futuras, secundarias_semana, carrera_rectora
+            if carrera_rectora["prioridad"] == "B" and (
+                fecha_inicio >= inicio_taper_r or fecha_inicio <= carrera_rectora["_fecha"] <= fecha_fin
+            ):
+                return "TAPER_B", carrera_rectora, secundarias_futuras, secundarias_semana, carrera_rectora
+
+        # 5. Micro-taper para carrera secundaria Prioridad B cuya semana/taper cae ahora
+        for c_sec in secundarias_futuras:
+            if c_sec["prioridad"] == "B" and c_sec["dias_taper"] > 0:
+                inicio_taper_b = c_sec["_fecha"] - datetime.timedelta(days=c_sec["dias_taper"])
+                if fecha_inicio >= inicio_taper_b or fecha_inicio <= c_sec["_fecha"] <= fecha_fin:
+                    return "TAPER_B", carrera_rectora, secundarias_futuras, secundarias_semana, c_sec
+
+        return None, carrera_rectora, secundarias_futuras, secundarias_semana, None
+
+    def _inferir_mesociclo_dinamico(self, fecha_inicio, fecha_fin, carreras, mesociclo_previo, forzar_descarga):
+        estado_especial, c_rectora, secundarias_futuras, secundarias_semana, c_taper = self._resolver_concurrencia(
+            fecha_inicio, fecha_fin, carreras
+        )
+
+        if estado_especial == "TRANSICION":
+            dias_pasados = (fecha_inicio - c_rectora["_fecha"]).days
+            nom = c_rectora.get("nombre", c_rectora.get("tipo", "Competencia A"))
+            directriz = (
+                f"\n[MESOCICLO INFERIDO DINÁMICAMENTE: TRANSICION POST-COMPETENCIA ({nom})]\n"
+                f"REGLA OBLIGATORIA: El atleta compitió hace {dias_pasados} días en un evento Prioridad A. "
+                f"Aplica regeneración tisular y parasimpática estricta: volumen reducido al 50%, exclusivamente Z1 y Z2 baja, cero impacto articular intenso y cero series de umbral.\n"
+            )
+            return "TRANSICION", c_rectora, secundarias_futuras, secundarias_semana, None, directriz
+
+        if not c_rectora:
+            directriz = "\n[MESOCICLO INFERIDO: BASE GENERAL]\nSin carreras futuras. Mantén desarrollo aeróbico polarizado.\n"
+            return "BASE", None, [], [], None, directriz
+
+        if estado_especial in ("TAPER_A", "TAPER_B"):
+            return estado_especial, c_rectora, secundarias_futuras, secundarias_semana, c_taper, ""
+
+        f_rectora = c_rectora["_fecha"]
+        dias_restantes_r = (f_rectora - fecha_inicio).days
+        dias_taper_r = c_rectora["dias_taper"]
+        dias_pre_taper = max(0, dias_restantes_r - dias_taper_r)
         semanas_pre_taper = (dias_pre_taper + 6) // 7
 
         nom_rectora = c_rectora.get("nombre", "Objetivo Principal")
@@ -112,7 +218,7 @@ class IntervalsWorkoutGenerator:
                 protocolo_test = (
                     "Esta semana se estrena el mesociclo. Programa tests de actualización de umbrales en días separados: "
                     "1) En Ciclismo (Martes): Test de FTP (20m máximo esfuerzo sostenido tras calentamiento). "
-                    "2) En Natación (Miércoles): Test CSS (0.400KM + 0.200KM máxima velocidad sostenida con descanso completo). "
+                    "2) En Natación (Miércoles): Test CSS (0.4km + 0.2km máxima velocidad sostenida con descanso completo). "
                     "3) En Carrera (Viernes): Test de 30m contrarreloj para determinar LTHR y Threshold Pace. "
                     "Mantén el resto de la semana estrictamente en Z1/Z2 para asegurar frescura en las mediciones."
                 )
@@ -121,10 +227,9 @@ class IntervalsWorkoutGenerator:
                 f"ORDEN OBLIGATORIA DE TEST: {protocolo_test}\n"
             )
 
-        return nuevo_meso, c_rectora, bloque_texto
+        return nuevo_meso, c_rectora, secundarias_futuras, secundarias_semana, None, bloque_texto
 
-    def _determinar_fase(self, macro_data):
-        hoy = datetime.date.today()
+    def _determinar_fase(self, macro_data, fecha_inicio, fecha_fin):
         carreras = macro_data.get("calendario_carreras", [])
         mesociclo_previo = macro_data.get("mesociclo_actual")
 
@@ -143,13 +248,9 @@ class IntervalsWorkoutGenerator:
         except Exception as e:
             logging.error(f"[Error leyendo CSV para fatiga] No se pudo evaluar el TSB: {e}")
 
-        nuevo_meso, carrera_ref, bloque_mesociclo = self._inferir_mesociclo_dinamico(
-            hoy, carreras, mesociclo_previo, forzar_descarga_por_fatiga
+        nuevo_meso, carrera_rectora, secundarias_futuras, secundarias_semana, carrera_taper, bloque_mesociclo = self._inferir_mesociclo_dinamico(
+            fecha_inicio, fecha_fin, carreras, mesociclo_previo, forzar_descarga_por_fatiga
         )
-
-        nombre_evento = carrera_ref.get("nombre", "Competencia") if carrera_ref else "Temporada"
-        tipo_evento = carrera_ref.get("tipo", "General") if carrera_ref else "General"
-        meta_evento = carrera_ref.get("meta", "No especificada") if carrera_ref else "No especificada"
 
         modelo = macro_data.get("modelo", "2x1")
         partes_modelo = modelo.split('x')
@@ -193,7 +294,16 @@ class IntervalsWorkoutGenerator:
         macro_data["semana_proxima"] = semana_proxima_num
         macro_data["semana_proxima_desc"] = fase_proxima
 
-        return fase_final_ejecucion, nuevo_meso, nombre_evento, tipo_evento, meta_evento, bloque_mesociclo, macro_data
+        return (
+            fase_final_ejecucion,
+            nuevo_meso,
+            carrera_rectora,
+            secundarias_futuras,
+            secundarias_semana,
+            carrera_taper,
+            bloque_mesociclo,
+            macro_data,
+        )
 
     def generar_entrenamientos(self):
         logging.info("\n>>> INICIANDO MOTOR DE GENERACIÓN DE WORKOUTS <<<")
@@ -203,7 +313,6 @@ class IntervalsWorkoutGenerator:
 
         lock_existente = self.blob_manager.leer_texto(self.lock_file)
         if lock_existente:
-            # Detectar ejecuciones terminadas o en curso
             if hoy_str in lock_existente or "progreso" in lock_existente.lower():
                 logging.warning(f"[Lock] Ya existe un registro de ejecución o un proceso activo para hoy ({hoy_str}). Abortando preventivamente.")
                 return
@@ -215,14 +324,42 @@ class IntervalsWorkoutGenerator:
         self.blob_manager.guardar_texto(self.lock_file, f"Pipeline en progreso para el {hoy_str}")
         logging.info("[Lock] Candado preventivo de ejecución inyectado en Azure.")
 
+        # Calcular ventana de planificación ANTES de evaluar fases y concurrencia
+        dias_es = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+        dia_str = dias_es[hoy_date.weekday()]
+
+        if hoy_date.weekday() == 6:
+            # Ejecución automatizada dominical: planificar próxima semana (Lunes a Domingo)
+            fecha_inicio = hoy_date + datetime.timedelta(days=1)
+            fecha_fin = fecha_inicio + datetime.timedelta(days=6)
+            texto_rango = f"desde mañana Lunes {fecha_inicio.isoformat()} hasta el domingo {fecha_fin.isoformat()}"
+            regla_prohibicion_fecha = f"PROHIBIDO generar sesiones para el día de hoy ({hoy_str}) o fechas anteriores a {fecha_inicio.isoformat()}."
+        else:
+            # Ejecución de bypass manual (mitad de semana)
+            fecha_inicio = hoy_date
+            fecha_fin = hoy_date + datetime.timedelta(days=6 - hoy_date.weekday())
+            texto_rango = f"desde hoy {dia_str} {hoy_str} hasta el domingo {fecha_fin.isoformat()}"
+            regla_prohibicion_fecha = f"PROHIBIDO generar sesiones para fechas anteriores a {fecha_inicio.isoformat()} o posteriores a {fecha_fin.isoformat()}."
+
         macro_str = self.blob_manager.leer_texto(self.macro_file)
         if not macro_str:
             logging.error(f"[Error Crítico] Archivo {self.macro_file} no encontrado en Azure.")
             return
 
         macro_data = json.loads(macro_str)
-        fase, meso_actual, nombre_evento, tipo_evento, meta_evento, bloque_mesociclo, nuevo_macro_data = self._determinar_fase(macro_data)
-        logging.info(f"[Mesociclo Inferido] {meso_actual} | [Fase Microciclo] {fase}")
+        (
+            fase,
+            meso_actual,
+            carrera_rectora,
+            secundarias_futuras,
+            secundarias_semana,
+            carrera_taper,
+            bloque_mesociclo,
+            nuevo_macro_data,
+        ) = self._determinar_fase(macro_data, fecha_inicio, fecha_fin)
+
+        nombre_rectora = carrera_rectora.get("nombre", "Temporada") if carrera_rectora else "Temporada"
+        logging.info(f"[Mesociclo Inferido] {meso_actual} | [Fase Microciclo] {fase} | [Carrera Rectora] {nombre_rectora}")
 
         self.blob_manager.guardar_texto(self.macro_file, json.dumps(nuevo_macro_data, indent=4))
 
@@ -234,19 +371,51 @@ class IntervalsWorkoutGenerator:
             logging.error(f"[Error Crítico] No se encontró {self.csv_file}. Abortando.")
             return
 
-        carreras = nuevo_macro_data.get("calendario_carreras", [])
-        bloque_calendario = "\n[CALENDARIO DE COMPETENCIAS, METAS Y TOPOGRAFÍA]\n"
-        if carreras:
-            bloque_calendario += "El atleta tiene los siguientes eventos programados en su temporada:\n"
-            for c in carreras:
-                nom = c.get('nombre', 'Evento')
-                desc = c.get('descripcion', 'Sin descripción específica.')
-                meta = c.get('meta', 'No especificada.')
-                taper = c.get('dias_taper', 7)
-                bloque_calendario += f"- {c.get('fecha')}: {nom} [{c.get('tipo')}] (Prioridad {c.get('prioridad')}). Taper: {taper} días. Meta: {meta}. Características: {desc}\n"
-            bloque_calendario += "ADAPTACIÓN BIOMECÁNICA Y PACING: Ajusta los ritmos de tempo, umbral y tiradas específicas en base a la Meta Objetivo y topografía del evento más cercano.\n"
+        # Construcción de bloque de calendario jerarquizado (Rectora vs Secundarias)
+        bloque_calendario = "\n[CARRERA RECTORA DEL MESOCICLO]\n"
+        if carrera_rectora:
+            bloque_calendario += (
+                f"- {carrera_rectora.get('fecha')}: {carrera_rectora.get('nombre', 'Evento')} "
+                f"[{carrera_rectora.get('tipo', 'General')}] (Prioridad {carrera_rectora.get('prioridad')}). "
+                f"Ventana prep: {carrera_rectora.get('semanas_prep')} semanas. "
+                f"Taper: {carrera_rectora.get('dias_taper')} días. "
+                f"Meta: {carrera_rectora.get('meta', 'No especificada')}. "
+                f"Características: {carrera_rectora.get('descripcion', 'Sin descripción específica.')}\n"
+                "REGLA DE RECTORÍA: Aplica la cuota de natación (Regla 17.2), el pacing objetivo y la especificidad topográfica "
+                "EXCLUSIVAMENTE en función de esta CARRERA RECTORA.\n"
+            )
         else:
             bloque_calendario += "No hay competencias próximas registradas. Aplica entrenamiento de base y desarrollo general.\n"
+
+        if secundarias_futuras:
+            bloque_calendario += "\n[EVENTOS SECUNDARIOS EN CONCURRENCIA (SUBORDINADOS A LA RECTORÍA)]\n"
+            for c_sec in secundarias_futuras:
+                bloque_calendario += (
+                    f"- {c_sec.get('fecha')}: {c_sec.get('nombre', 'Evento')} "
+                    f"[{c_sec.get('tipo', 'General')}] (Prioridad {c_sec.get('prioridad')}, Taper {c_sec.get('dias_taper')}d). "
+                    f"Meta: {c_sec.get('meta', 'Entrenamiento con dorsal')}.\n"
+                )
+            bloque_calendario += (
+                "PROHIBIDO alterar la cuota semanal de natación o el foco del mesociclo por eventos secundarios Prioridad B o C.\n"
+            )
+
+        # Directiva explícita si cae una carrera secundaria Prioridad C dentro de esta semana
+        bloque_evento_c_semana = ""
+        eventos_c_semana = [c for c in secundarias_semana if c.get("prioridad") == "C"]
+        if eventos_c_semana:
+            for c_c in eventos_c_semana:
+                bloque_evento_c_semana += (
+                    f"\n[EVENTO SECUNDARIO PRIORIDAD C ESTA SEMANA: {c_c.get('nombre')} ({c_c.get('fecha')})]\n"
+                    f"REGLA DE CONCURRENCIA: El atleta correrá {c_c.get('nombre')} [{c_c.get('tipo')}] el {c_c.get('fecha')} "
+                    f"estrictamente como ENTRENAMIENTO CON DORSAL (CERO taper semanal). "
+                    f"Mantén el volumen y foco de lunes a viernes orientado a {nombre_rectora}, evitando sesiones Z4+ en las 24h previas al {c_c.get('fecha')}. "
+                    f"NO programes sesiones de entrenamiento el día {c_c.get('fecha')} (ese evento sustituye la tirada larga o brick).\n"
+                )
+
+        evento_taper = carrera_taper if carrera_taper else carrera_rectora
+        nombre_taper = evento_taper.get("nombre", "Competencia") if evento_taper else "Competencia"
+        tipo_taper = evento_taper.get("tipo", "General") if evento_taper else "General"
+        meta_taper = evento_taper.get("meta", "No especificada") if evento_taper else "No especificada"
 
         directriz_fase = ""
         if fase == "CARGA":
@@ -258,32 +427,22 @@ class IntervalsWorkoutGenerator:
         elif fase == "TRANSICION":
             directriz_fase = "\n[FASE DEL MICROCICLO: TRANSICIÓN POST-CARRERA]\nREGLA OBLIGATORIA: Semana de recuperación profunda post-competencia. Prohibido cualquier bloque en Z3, Z4 o Z5.\n"
         elif fase == "TAPER_A":
-            directriz_fase = f"\n[FASE ESTRATÉGICA: TAPER PROFUNDO PARA {nombre_evento} ({tipo_evento})]\nREGLA OBLIGATORIA: Reduce el volumen de resistencia drásticamente (50%), pero MANTÉN LA INTENSIDAD. Debes incluir intervalos cortos al ritmo de la meta ({meta_evento}) enfocado en {tipo_evento}. Mantén la tensión neuromuscular sin fatiga residual.\n"
+            directriz_fase = f"\n[FASE ESTRATÉGICA: TAPER PROFUNDO PARA {nombre_taper} ({tipo_taper})]\nREGLA OBLIGATORIA: Reduce el volumen de resistencia drásticamente (50%), pero MANTÉN LA INTENSIDAD. Debes incluir intervalos cortos al ritmo de la meta ({meta_taper}) enfocado en {tipo_taper}. Mantén la tensión neuromuscular sin fatiga residual.\n"
         elif fase == "TAPER_B":
-            directriz_fase = f"\n[FASE ESTRATÉGICA: MICRO-TAPER PARA {nombre_evento} ({tipo_evento})]\nREGLA OBLIGATORIA: Mantén el volumen y estructura normal de lunes a miércoles. Solo a partir del jueves reduce drásticamente el volumen y carga de las sesiones previas al evento. Mantén activaciones de intensidad cortas orientadas al ritmo de {meta_evento}.\n"
-
-        dias_es = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
-        dia_str = dias_es[hoy_date.weekday()]
-
-        if hoy_date.weekday() == 6:
-            # Ejecución automatizada dominical: planificar próxima semana (Lunes a Domingo)
-            fecha_inicio = hoy_date + datetime.timedelta(days=1)
-            fecha_fin = fecha_inicio + datetime.timedelta(days=6)
-            texto_rango = f"desde mañana Lunes {fecha_inicio.isoformat()} hasta el domingo {fecha_fin.isoformat()}"
-        else:
-            # Ejecución de bypass manual (mitad de semana)
-            fecha_inicio = hoy_date
-            fecha_fin = hoy_date + datetime.timedelta(days=6 - hoy_date.weekday())
-            texto_rango = f"desde hoy {dia_str} {hoy_str} hasta el domingo {fecha_fin.isoformat()}"
+            directriz_fase = f"\n[FASE ESTRATÉGICA: MICRO-TAPER PARA {nombre_taper} ({tipo_taper})]\nREGLA OBLIGATORIA: Mantén el volumen y estructura normal de lunes a miércoles orientados a la CARRERA RECTORA ({nombre_rectora}). Solo a partir del jueves reduce drásticamente el volumen y carga de las sesiones previas al evento {nombre_taper} ({evento_taper.get('fecha')}). Mantén activaciones cortas al ritmo de {meta_taper} y NO programes entrenamientos el día del evento.\n"
 
         anclaje_temporal = (
             f"\n[RELOJ DEL SISTEMA]\n"
             f"CRÍTICO: Hoy es {dia_str}, {hoy_str}. "
             f"Genera la matriz de entrenamientos ESTRICTAMENTE {texto_rango}. "
-            f"PROHIBIDO generar sesiones para el día de hoy o fechas anteriores a {fecha_inicio.isoformat()}.\n"
+            f"{regla_prohibicion_fecha}\n"
         )
 
-        prompt_final = f"{system_prompt}{anclaje_temporal}{bloque_calendario}{bloque_mesociclo}{directriz_fase}\n{manifiesto}\n\n[DATOS BIOMÉTRICOS Y DE RENDIMIENTO ACTUALES]\n{contexto_csv}"
+        prompt_final = (
+            f"{system_prompt}{anclaje_temporal}{bloque_calendario}"
+            f"{bloque_mesociclo}{bloque_evento_c_semana}{directriz_fase}\n"
+            f"{manifiesto}\n\n[DATOS BIOMÉTRICOS Y DE RENDIMIENTO ACTUALES]\n{contexto_csv}"
+        )
 
         logging.info(f"[Conexión] Solicitando inferencia a {self.model_version} (Thinking: {self.thinking_level} | Prompt de {len(prompt_final)} caracteres)...")
 
